@@ -1,11 +1,18 @@
 import datetime
+import json
 import logging
+import os
 from time import perf_counter
 
+import boto3
 import click
 
 from dsc.config import Config
-from dsc.db.models import ItemSubmissionDB
+from dsc.db.models import (
+    ItemSubmissionDB,
+    ItemSubmissionCreateError,
+    ItemSubmissionExistsError,
+)
 from dsc.exceptions import BatchCreationFailedError
 from dsc.utils.aws.s3 import run_aws_cli_sync
 from dsc.workflows.base import Workflow
@@ -119,6 +126,9 @@ def create(
     """Create a batch of item submissions."""
     workflow = ctx.obj["workflow"]
 
+    # step function client to update task state
+    sfn_client = boto3.client("stepfunctions")
+
     if sync_data:
         try:
             ctx.invoke(
@@ -136,10 +146,24 @@ def create(
     # init list of batch creation errors
     batch_creation_errors: list = []
     try:
-        workflow.create_batch(synced=sync_data)
-    except BatchCreationFailedError as exception:
+        batch_id = workflow.create_batch(synced=sync_data)
+        if CONFIG.task_token:
+            sfn_client.send_task_success(
+                taskToken=CONFIG.task_token, output=json.dumps({"batch_id": batch_id})
+            )
+    except (
+        BatchCreationFailedError,
+        ItemSubmissionExistsError,
+        ItemSubmissionCreateError,
+    ) as exception:
         logger.error("Failed to create batch")  # noqa: TRY400
-        batch_creation_errors.extend(exception.errors)
+
+        match exception:
+            case BatchCreationFailedError():
+                batch_creation_errors.extend(exception.errors)
+
+        if CONFIG.task_token:
+            sfn_client.send_task_failure(taskToken=CONFIG.task_token)
 
     if email_recipients:
         workflow.send_report(

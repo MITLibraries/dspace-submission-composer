@@ -224,7 +224,7 @@ class Workflow(ABC):
         """
 
     @final
-    def create_batch(self, *, synced: bool = False) -> None:
+    def create_batch(self, *, synced: bool = False) -> str:
         """Create a batch of item submissions for processing.
 
         A "batch" refers to a collection of item submissions that are grouped together
@@ -239,6 +239,8 @@ class Workflow(ABC):
         if errors:
             raise BatchCreationFailedError(errors)
         self._create_batch_in_db(item_submissions)
+
+        return self.batch_id
 
     @abstractmethod
     def prepare_batch(self, *, synced: bool = False) -> tuple[list, ...]:

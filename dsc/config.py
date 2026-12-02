@@ -39,6 +39,7 @@ class Config:
         "RETRY_THRESHOLD",
         "S3_BUCKET_SYNC_SOURCE",
         "WARNING_ONLY_LOGGERS",
+        "TASK_TOKEN",
         # dspace credentials
         "DIGCOLL_RW_API_CREDS_JSON",
         "OPENSCHOL_RW_API_CREDS_JSON",
@@ -105,6 +106,10 @@ class Config:
         if _excluded_loggers := os.getenv("WARNING_ONLY_LOGGERS"):
             return _excluded_loggers.split(",")
         return []
+
+    @property
+    def task_token(self) -> str | None:
+        return os.getenv("TASK_TOKEN")
 
     # dspace credentials
     @property
