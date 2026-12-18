@@ -118,26 +118,45 @@ class Wiley(Workflow):
         )[0].to_list()
         logger.info(f"Retrieved {len(dois)} DOIs from input file")
 
-        # prepare an ItemSubmission for each DOI
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [
-                executor.submit(
-                    self._prepare_item_submission, doi, tmp_batch_path, skip_list
-                )
-                for doi in dois
-            ]
+        # check max size to create
+        if CONFIG.wiley_max_create_size:
+            logger.info(
+                "Number of item submissions that can be created is limited to: %s",
+                CONFIG.wiley_max_create_size,
+            )
+        max_create_size = CONFIG.wiley_max_create_size or len(dois)
 
-            for future in concurrent.futures.as_completed(futures):
-                create_summary["total"] += 1
-                item_submission = future.result()
-                if item_submission:
-                    item_submissions.append(item_submission)
-                    if item_submission.status == ItemSubmissionStatus.CREATE_FAILED:
-                        create_summary["errors"] += 1
-                    elif item_submission.status == ItemSubmissionStatus.CREATE_SUCCESS:
-                        create_summary["created"] += 1
-                else:
-                    create_summary["skipped"] += 1
+        # prepare an ItemSubmission for each DOI
+        unprocessed_dois = dois
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+            while unprocessed_dois and create_summary["created"] < max_create_size:
+                # cap chunk size at the remaining number of items to create
+                chunk_size = max_create_size - create_summary["created"]
+                chunk_dois, unprocessed_dois = (
+                    unprocessed_dois[:chunk_size],
+                    unprocessed_dois[chunk_size:],
+                )
+
+                futures = [
+                    executor.submit(
+                        self._prepare_item_submission, doi, tmp_batch_path, skip_list
+                    )
+                    for doi in chunk_dois
+                ]
+
+                for future in concurrent.futures.as_completed(futures):
+                    create_summary["total"] += 1
+                    item_submission = future.result()
+                    if item_submission:
+                        item_submissions.append(item_submission)
+                        if item_submission.status == ItemSubmissionStatus.CREATE_FAILED:
+                            create_summary["errors"] += 1
+                        elif (
+                            item_submission.status == ItemSubmissionStatus.CREATE_SUCCESS
+                        ):
+                            create_summary["created"] += 1
+                    else:
+                        create_summary["skipped"] += 1
 
         # sync batch folder in temporary directory to batch folder in DSC S3 bucket
         run_aws_cli_sync(

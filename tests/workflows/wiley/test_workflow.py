@@ -1,7 +1,9 @@
 # ruff: noqa: SLF001
 import json
+import os
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 from freezegun import freeze_time
 
@@ -35,9 +37,16 @@ def wiley_workflow_instance():
 def mock_item_submission():
     """Factory for a fake ItemSubmission with sensible defaults."""
 
-    def _make(item_identifier="001", message_id="abc", *, ready_to_submit=True):
+    def _make(
+        item_identifier="001",
+        message_id="abc",
+        *,
+        ready_to_submit=True,
+        status=ItemSubmissionStatus.CREATE_SUCCESS,
+    ):
         item = MagicMock(name=f"ItemSubmission({item_identifier})")
         item.item_identifier = item_identifier
+        item.status = status
         item.ready_to_submit.return_value = ready_to_submit
         item.prepare_dspace_metadata.return_value = None
         item.send_submission_message.return_value = {"MessageId": message_id}
@@ -45,6 +54,127 @@ def mock_item_submission():
         return item
 
     return _make
+
+
+@pytest.fixture
+def mock_prepare_batch_dependencies(tmp_path):
+    """Patch external dependencies of `prepare_batch`; yields a DOI setter."""
+    with (
+        patch("dsc.workflows.wiley.workflow.S3Client"),
+        patch("dsc.workflows.wiley.workflow.run_aws_cli_sync"),
+        patch("dsc.workflows.wiley.workflow.pd.read_csv") as mock_read_csv,
+        patch.object(Wiley, "_create_tmp_batch_dir", return_value=str(tmp_path)),
+        patch.object(Wiley, "_get_current_wiley_csv_uri", return_value="s3://csv"),
+        patch.object(Wiley, "_get_completed_item_submission_ids", return_value=[]),
+    ):
+
+        def _set_dois(dois):
+            mock_read_csv.return_value = pd.DataFrame(dois)
+
+        yield _set_dois
+
+
+# ============
+# Unit tests
+# ============
+
+
+def test_workflow_prepare_batch_max_create_size_not_set(
+    wiley_workflow_instance,
+    mock_prepare_batch_dependencies,
+    mock_item_submission,
+    monkeypatch,
+):
+
+    monkeypatch.delenv("WILEY_MAX_CREATE_SIZE", raising=False)
+    dois = [f"10.1/{i}" for i in range(8)]
+    mock_prepare_batch_dependencies(dois)
+
+    expected_number_of_items = len(dois)
+    with patch.object(
+        Wiley,
+        "_prepare_item_submission",
+        side_effect=lambda doi, *_: mock_item_submission(doi),
+    ) as mock_prepare:
+        wiley_workflow_instance.prepare_batch()
+
+    assert mock_prepare.call_count == expected_number_of_items
+
+
+def test_workflow_prepare_batch_max_create_size_larger_than_batch(
+    wiley_workflow_instance,
+    mock_prepare_batch_dependencies,
+    mock_item_submission,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setenv("WILEY_MAX_CREATE_SIZE", "50")
+    dois = [f"10.1/{i}" for i in range(4)]
+    mock_prepare_batch_dependencies(dois)
+
+    with patch.object(
+        Wiley,
+        "_prepare_item_submission",
+        side_effect=lambda doi, *_: mock_item_submission(doi),
+    ):
+        item_submissions, _ = wiley_workflow_instance.prepare_batch()
+
+    assert sorted(i.item_identifier for i in item_submissions) == dois
+    assert (
+        json.dumps({"total": 4, "created": 4, "skipped": 0, "errors": 0}) in caplog.text
+    )
+
+
+def test_workflow_prepare_batch_max_create_size_limits_items_created(
+    wiley_workflow_instance,
+    mock_prepare_batch_dependencies,
+    mock_item_submission,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setenv("WILEY_MAX_CREATE_SIZE", "3")
+    mock_prepare_batch_dependencies([f"10.1/{i}" for i in range(10)])
+
+    expected_number_of_items = int(os.environ["WILEY_MAX_CREATE_SIZE"])
+    with patch.object(
+        Wiley,
+        "_prepare_item_submission",
+        side_effect=lambda doi, *_: mock_item_submission(doi),
+    ) as mock_prepare:
+        wiley_workflow_instance.prepare_batch()
+
+    assert mock_prepare.call_count == expected_number_of_items
+
+
+def test_workflow_prepare_batch_max_create_size_count_successes_only(
+    wiley_workflow_instance,
+    mock_prepare_batch_dependencies,
+    mock_item_submission,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setenv("WILEY_MAX_CREATE_SIZE", "2")
+    mock_prepare_batch_dependencies([f"10.1/{i}" for i in range(10)])
+
+    def _prepare(doi, *_):
+        if doi == "10.1/0":
+            return None  # skipped
+        if doi == "10.1/1":
+            return mock_item_submission(doi, status=ItemSubmissionStatus.CREATE_FAILED)
+        return mock_item_submission(doi)
+
+    with patch.object(Wiley, "_prepare_item_submission", side_effect=_prepare):
+        item_submissions, _ = wiley_workflow_instance.prepare_batch()
+
+    # 1 skipped + 1 failed + 2 created
+    assert sorted(i.item_identifier for i in item_submissions) == [
+        "10.1/1",
+        "10.1/2",
+        "10.1/3",
+    ]
+    assert (
+        json.dumps({"total": 4, "created": 2, "skipped": 1, "errors": 1}) in caplog.text
+    )
 
 
 @patch("dsc.workflows.wiley.workflow.Wiley._get_manuscript_from_wiley")
@@ -141,11 +271,6 @@ def test_workflow_update_batch_id():
     workflow = Wiley(batch_id="batch-aaa")
 
     assert workflow._update_batch_id(batch_id="batch-aaa") == "batch-aaa-20250101T090000Z"
-
-
-# ============
-# Unit tests
-# ============
 
 
 @patch("dsc.workflows.wiley.workflow.Wiley._load_batch_manifest")
