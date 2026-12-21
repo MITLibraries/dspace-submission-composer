@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import logging
 from time import perf_counter
 
@@ -67,7 +67,7 @@ def post_main_group_subcommand(
     logger.info(
         "Total time elapsed: %s",
         str(
-            datetime.timedelta(seconds=perf_counter() - ctx.obj["start_time"]),
+            dt.timedelta(seconds=perf_counter() - ctx.obj["start_time"]),
         ),
     )
 
