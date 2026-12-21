@@ -272,58 +272,69 @@ class Wiley(Workflow):
             logger.info(f"Item with item_identifier={doi} already submitted to DSpace")
             return None
 
-        item_submission = ItemSubmission(
-            batch_id=self.batch_id,
-            item_identifier=doi,
-            workflow_name=self.workflow_name,
-        )
-
         # check if item with DOI exists
         try:
-            dspace_item = self._get_item_from_dspace(item_submission.item_identifier)
+            dspace_item = self._get_item_from_dspace(doi)
         except exceptions.DSpaceClientSearchError as exception:
-            item_submission.status = ItemSubmissionStatus.CREATE_FAILED
-            item_submission.status_details = str(exception)
-            return item_submission
+            return ItemSubmission(
+                batch_id=self.batch_id,
+                item_identifier=doi,
+                workflow_name=self.workflow_name,
+                status=ItemSubmissionStatus.CREATE_FAILED,
+                status_details=str(exception),
+            )
 
-        if dspace_item and self._verify_item_from_dspace_matches_doi(
-            dspace_item, item_submission.item_identifier
-        ):
+        if dspace_item:
             logger.info(
                 f"Found an item in DSpace associated with item_identifier={doi}: {dspace_item.handle}"  # noqa: E501
             )
-            item_submission.dspace_handle = dspace_item.handle
-            item_submission.status = ItemSubmissionStatus.CREATE_SKIPPED
-            item_submission.status_details = (
-                f"Item with item_identifier={doi} already submitted to DSpace"
+            return ItemSubmission(
+                batch_id=self.batch_id,
+                item_identifier=doi,
+                workflow_name=self.workflow_name,
+                dspace_handle=dspace_item.handle,
+                status=ItemSubmissionStatus.CREATE_SKIPPED,
+                status_details=(
+                    f"Item with item_identifier={doi} already submitted to DSpace"
+                ),
             )
-            return item_submission
 
         # get manuscript from Wiley server
         try:
             self._get_manuscript_from_wiley(
-                item_identifier=item_submission.item_identifier,
+                item_identifier=doi,
                 output_dir=output_dir,
             )
         except exceptions.ItemBitstreamsNotFoundError as exception:
-            item_submission.status = ItemSubmissionStatus.CREATE_FAILED
-            item_submission.status_details = str(exception)
-            return item_submission
+            return ItemSubmission(
+                batch_id=self.batch_id,
+                item_identifier=doi,
+                workflow_name=self.workflow_name,
+                status=ItemSubmissionStatus.CREATE_FAILED,
+                status_details=str(exception),
+            )
 
         # get metadata from Crossref
         try:
             self._get_metadata_from_crossref(
-                item_identifier=item_submission.item_identifier,
+                item_identifier=doi,
                 output_dir=output_dir,
             )
         except exceptions.ItemMetadataNotFoundError as exception:
-            item_submission.status = ItemSubmissionStatus.CREATE_FAILED
-            item_submission.status_details = str(exception)
-            return item_submission
+            return ItemSubmission(
+                batch_id=self.batch_id,
+                item_identifier=doi,
+                workflow_name=self.workflow_name,
+                status=ItemSubmissionStatus.CREATE_FAILED,
+                status_details=str(exception),
+            )
 
-        item_submission.status = ItemSubmissionStatus.CREATE_SUCCESS
-
-        return item_submission
+        return ItemSubmission(
+            batch_id=self.batch_id,
+            item_identifier=doi,
+            workflow_name=self.workflow_name,
+            status=ItemSubmissionStatus.CREATE_SUCCESS,
+        )
 
     def _create_tmp_batch_dir(self, tmp_dir: tempfile.TemporaryDirectory) -> str:
         """Create temporary directory for batch preparation."""
@@ -360,69 +371,30 @@ class Wiley(Workflow):
 
         return [item_submission.item_identifier for item_submission in item_submissions]
 
-    def _get_item_from_dspace(self, item_identifier: str) -> DSpaceItem:
+    def _get_item_from_dspace(self, doi: str) -> DSpaceItem:
         """Get Item object from DSpace given an item identifier.
 
         This method expects only a single Item object for a given item identifier
         (if any). If DSpaceClient.search_objects returns None or a list of more than
         one Item objects, this method raises exceptions.DSpaceClientSearchError.
         """
-        logger.debug(
-            f"Searching DSpace for an item with dc.relation.isversionof=https://doi.org/{item_identifier}"
-        )
+        logger.debug(f"Searching DSpace for an item that contains the DOI {doi}")
 
         dspace_objects = self.dspace_client.search_objects(
-            query=f"dc.relation.isversionof:{item_identifier}",
+            query=f'dc.relation.isversionof:"{doi}$"',
             scope=CONFIG.wiley_collection_uuid,
             dso_type="item",
         )
 
-        if dspace_objects is None:
-            raise exceptions.DSpaceClientSearchError(
-                f"Failed search for item with dc.relation.isversionof={item_identifier} "
-                f"in collection {CONFIG.wiley_collection_uuid}"
-            )
-
         if len(dspace_objects) > 1:
             raise exceptions.DSpaceClientSearchError(
-                f"Expecting one item with dc.relation.isversionof={item_identifier} "
-                f"in collection {CONFIG.wiley_collection_uuid}; found {len(dspace_objects)} items"  # noqa: E501
+                f"Expecting one item in collection {CONFIG.wiley_collection_uuid}; "
+                f"found {len(dspace_objects)} items"
             )
-
         if len(dspace_objects) == 0:
             return None
 
         return dspace_objects[0]
-
-    @staticmethod
-    def _verify_item_from_dspace_matches_doi(dspace_item: DSpaceItem, doi: str) -> bool:
-        """Verify that a DSpace item is associated with the DOI.
-
-        The DSpace search may return hits that only partially match the DOI
-        (e.g., because the metadata field is tokenized), so this method checks
-        the item's dc.relation.isversionof values directly. The DOI is
-        considered a match when a complete identifier or recognized DOI URL
-        matches, ignoring case and surrounding whitespace.
-
-        Args:
-            dspace_item: Item object returned by a DSpace search.
-            doi: The DOI to look for in the item's metadata.
-
-        Returns:
-            True if the DOI is found in dc.relation.isversionof, otherwise False.
-        """
-        normalized_doi = doi.strip().casefold()
-        accepted_values = {
-            normalized_doi,
-            f"https://doi.org/{normalized_doi}",
-            f"http://doi.org/{normalized_doi}",
-            f"https://dx.doi.org/{normalized_doi}",
-            f"http://dx.doi.org/{normalized_doi}",
-        }
-        return any(
-            entry.get("value", "").strip().casefold() in accepted_values
-            for entry in dspace_item.metadata.get("dc.relation.isversionof", [])
-        )
 
     def _get_manuscript_from_wiley(self, item_identifier: str, output_dir: str) -> str:
         """Download PDF from Wiley.

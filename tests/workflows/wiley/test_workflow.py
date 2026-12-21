@@ -192,6 +192,8 @@ def test_workflow_prepare_item_submission_success(
     wiley_workflow_instance,
     tmp_path,
 ):
+    mock_get_item_from_dspace.return_value = None
+
     result = wiley_workflow_instance._prepare_item_submission(
         doi="10.1234/abcd",
         output_dir=str(tmp_path),
@@ -215,12 +217,14 @@ def test_workflow_prepare_item_submission_success(
 
 
 @patch("dsc.workflows.wiley.workflow.Wiley._get_manuscript_from_wiley")
-@patch("dsc.workflows.wiley.workflow.Wiley._get_item_from_dspace", new=MagicMock())
+@patch("dsc.workflows.wiley.workflow.Wiley._get_item_from_dspace")
 def test_workflow_prepare_item_submission_failed(
+    mock_get_item_from_dspace,
     mock_get_manuscript_from_wiley,
     wiley_workflow_instance,
     tmp_path,
 ):
+    mock_get_item_from_dspace.return_value = None
     mock_get_manuscript_from_wiley.side_effect = exceptions.ItemBitstreamsNotFoundError
 
     result = wiley_workflow_instance._prepare_item_submission(

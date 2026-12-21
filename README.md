@@ -48,8 +48,6 @@ Several DSC workflows involve reading metadata CSV files and searching for bitst
 
 ### Required
 
-#### Global
-
 ```shell
 WORKSPACE=### Set to `dev` for local development, this will be set to `stage` and `prod` in those environments by Terraform.
 SENTRY_DSN=### If set to a valid Sentry DSN, enables Sentry exception monitoring. This is not needed for local development.
@@ -78,7 +76,11 @@ MINIO_ROOT_PASSWORD=### Password for root user account MinIO server.
 
 ```shell
 DIGITIZED_THESES_S3_BUCKET=### The name of the 'workspace' S3 bucket where Imaging Lab uploads batches of item submissions.
+DIGITIZED_THESES_COLLECTION_HANDLES=### JSON string of collection handles in the MIT Theses community (i.e., Bachelor, Engineer, Master, Doctoral).
+DIGITIZED_THESES_COMMUNITY_UUID=### The UUID for the MIT Theses community.
 DIGITIZED_THESES_METADATA_API_URL=### The endpoint for the Alma SRU (Search/Retrieve via URL) API, excluding the 'http' scheme.
+WILEY_MAX_CREATE_SIZE=### The max number of items that can be created (during the "create" step) for a given batch. [OPTIONAL]
+WILEY_COLLECTION_UUID=### The UUID for the MIT Open Access Articles collection.
 ```
 
 ## Related Assets
