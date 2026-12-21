@@ -401,9 +401,8 @@ class Wiley(Workflow):
         The DSpace search may return hits that only partially match the DOI
         (e.g., because the metadata field is tokenized), so this method checks
         the item's dc.relation.isversionof values directly. The DOI is
-        considered a match if it appears within any of those values, which
-        allows for values stored as a DOI URL (e.g., 'https://doi.org/<doi>').
-        The comparison is case-sensitive.
+        considered a match when a complete identifier or recognized DOI URL
+        matches, ignoring case and surrounding whitespace.
 
         Args:
             dspace_item: Item object returned by a DSpace search.
@@ -412,14 +411,18 @@ class Wiley(Workflow):
         Returns:
             True if the DOI is found in dc.relation.isversionof, otherwise False.
         """
-        if dspace_item.metadata.get("dc.relation.isversionof"):
-            dc_relation_isversionof_values = [
-                entry.get("value", "")
-                for entry in dspace_item.metadata["dc.relation.isversionof"]
-            ]
-            if doi in "|".join(dc_relation_isversionof_values):
-                return True
-        return False
+        normalized_doi = doi.strip().casefold()
+        accepted_values = {
+            normalized_doi,
+            f"https://doi.org/{normalized_doi}",
+            f"http://doi.org/{normalized_doi}",
+            f"https://dx.doi.org/{normalized_doi}",
+            f"http://dx.doi.org/{normalized_doi}",
+        }
+        return any(
+            entry.get("value", "").strip().casefold() in accepted_values
+            for entry in dspace_item.metadata.get("dc.relation.isversionof", [])
+        )
 
     def _get_manuscript_from_wiley(self, item_identifier: str, output_dir: str) -> str:
         """Download PDF from Wiley.
