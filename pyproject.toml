@@ -18,7 +18,7 @@ dependencies = [
     "pandas",
     "pynamodb",
     "requests>=2.34.0",
-    "sentry-sdk",
+    "sentry-sdk<3",
     "smart_open",
 ]
 

@@ -50,6 +50,7 @@ class Config:
         # wiley
         "WILEY_BITSTREAM_API_URL",
         "WILEY_METADATA_API_URL",
+        "WILEY_MAX_CREATE_SIZE",
     ]
 
     @property
@@ -153,6 +154,13 @@ class Config:
         if not value:
             raise ValueError("Env var 'DIGITIZED_THESES_S3_BUCKET' must be defined")
         return value
+
+    @property
+    def wiley_max_create_size(self) -> int | None:
+        value = os.getenv("WILEY_MAX_CREATE_SIZE")
+        if value is None:
+            return value
+        return int(value)
 
     @property
     def wiley_bitstream_api_url(self) -> str | None:
