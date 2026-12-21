@@ -48,6 +48,7 @@ class Config:
         "DIGITIZED_THESES_METADATA_API_URL",
         "DIGITIZED_THESES_S3_BUCKET",
         # wiley
+        "WILEY_COLLECTION_UUID",
         "WILEY_BITSTREAM_API_URL",
         "WILEY_METADATA_API_URL",
         "WILEY_MAX_CREATE_SIZE",
@@ -156,11 +157,11 @@ class Config:
         return value
 
     @property
-    def wiley_max_create_size(self) -> int | None:
-        value = os.getenv("WILEY_MAX_CREATE_SIZE")
-        if value is None:
-            return value
-        return int(value)
+    def wiley_collection_uuid(self) -> str:
+        value = os.getenv("WILEY_COLLECTION_UUID")
+        if not value:
+            raise ValueError("Env var 'WILEY_COLLECTION_UUID' must be defined")
+        return value
 
     @property
     def wiley_bitstream_api_url(self) -> str | None:
@@ -175,6 +176,13 @@ class Config:
         if not value:
             raise ValueError("Env var 'WILEY_METADATA_API_URL' must be defined")
         return value
+
+    @property
+    def wiley_max_create_size(self) -> int | None:
+        value = os.getenv("WILEY_MAX_CREATE_SIZE")
+        if value is None:
+            return value
+        return int(value)
 
     def get_dspace_credentials(self, submission_system: Literal["IR-8", "DDC-8"]) -> dict:
         """Get parsed dspace credentials."""

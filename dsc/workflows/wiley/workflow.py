@@ -11,6 +11,8 @@ from typing import Any, ClassVar
 import pandas as pd
 import requests
 import smart_open
+from dspace_rest_client.client import DSpaceClient
+from dspace_rest_client.models import Item as DSpaceItem
 
 from dsc import exceptions
 from dsc.config import Config
@@ -49,9 +51,61 @@ class Wiley(Workflow):
     workflow_name: str = "wiley"
     metadata_transformer = WileyTransformer
     required_env_vars: ClassVar[list] = [
+        "OPENSCHOL_RW_API_CREDS_JSON",
+        "WILEY_COLLECTION_UUID",
         "WILEY_BITSTREAM_API_URL",
         "WILEY_METADATA_API_URL",
     ]
+
+    def __init__(self, batch_id: str):
+        self._dspace_client = None
+        super().__init__(batch_id)
+
+    @property
+    def dspace_client(self) -> DSpaceClient:
+        if not self._dspace_client:
+            logger.debug(
+                f"Creating DSpace client for destination {self.submission_system}"
+            )
+
+            try:
+                credentials = CONFIG.get_dspace_credentials(
+                    submission_system=self.submission_system
+                )
+            except KeyError as exception:
+                raise exceptions.DSpaceClientCredentialsNotFoundError(
+                    f"No credentials for {self.submission_system}"
+                ) from exception
+
+            client = DSpaceClient(
+                api_endpoint=credentials["url"],
+                username=credentials["user"],
+                password=credentials["password"],
+                fake_user_agent=True,
+            )
+            # add custom request headers
+            # TODO: Remove after header management has been standardized in
+            #       the 3rd party dspace-rest-python client
+            if credentials.get("headers"):
+                headers = json.loads(credentials["headers"])
+                client.request_headers.update(headers)
+                client.auth_request_headers.update(headers)
+                client.list_request_headers.update(headers)
+                client.session.headers.update(headers)
+
+            authenticated = client.authenticate()
+            if not authenticated:
+                raise exceptions.DSpaceClientAuthenticationError(
+                    credentials["url"], credentials["user"]
+                )
+
+            self._dspace_client = client
+            logger.info(
+                f"Successfully authenticated to {credentials['url']} "
+                f"as {credentials['user']}"
+            )
+
+        return self._dspace_client
 
     def get_batch_bitstream_uris(self) -> list[str]:
         raise NotImplementedError
@@ -106,10 +160,6 @@ class Wiley(Workflow):
             ),
         )
 
-        # get list of DOIs for completed item submissions
-        skip_list = self._get_completed_item_submission_ids()
-        logger.info(f"There are {len(skip_list)} completed Wiley item submissions")
-
         # get list of DOIs
         dois = pd.read_csv(
             Path(tmp_batch_path) / "MIT_Authored_Articles_Wiley.csv",
@@ -117,6 +167,10 @@ class Wiley(Workflow):
             header=None,
         )[0].to_list()
         logger.info(f"Retrieved {len(dois)} DOIs from input file")
+
+        # get list of DOIs for completed item submissions
+        skip_list = self._get_ingested_item_ids_from_dynamodb()
+        logger.info(f"There are {len(skip_list)} completed Wiley item submissions")
 
         # check max size to create
         if CONFIG.wiley_max_create_size:
@@ -155,7 +209,12 @@ class Wiley(Workflow):
                             item_submission.status == ItemSubmissionStatus.CREATE_SUCCESS
                         ):
                             create_summary["created"] += 1
+                        elif (
+                            item_submission.status == ItemSubmissionStatus.CREATE_SKIPPED
+                        ):
+                            create_summary["skipped"] += 1
                     else:
+                        # item identifier was in skip_list (record exists in DynamoDB)
                         create_summary["skipped"] += 1
 
         # sync batch folder in temporary directory to batch folder in DSC S3 bucket
@@ -178,8 +237,16 @@ class Wiley(Workflow):
     ) -> ItemSubmission | None:
         """Prepare an item submission associated with the DOI.
 
-        The method will attempt to retrieve a PDF from Wiley and fetch
-        metadata from Crossref (in that order).
+        The method first checks whether the DOI was already submitted:
+            - If the DOI is in the skip list, the method returns None.
+            - If DSpace already has an item associated with the DOI (see
+              _get_item_from_dspace), the method returns an ItemSubmission
+              with a status of "create_skipped" and the DSpace handle.
+            - If the DSpace search fails, the method returns an ItemSubmission
+              with a status of "create_failed".
+
+        Otherwise, the method will attempt to retrieve a PDF from Wiley and
+        fetch metadata from Crossref (in that order).
             - If the method fails to retrieve a PDF, the method will
               skip fetching metadata.
             - If the method fails to retrieve the metadata, the downloaded
@@ -194,6 +261,9 @@ class Wiley(Workflow):
             output_dir: Where to save the downloaded submissions assets.
             skip_list: A list of DOIs to skip (i.e., item submissions that
                 were already submitted to the submission queue). Defaults to None.
+
+        Returns:
+            An ItemSubmission, or None if the DOI is in the skip list.
         """
         if skip_list is None:
             skip_list = []
@@ -208,23 +278,50 @@ class Wiley(Workflow):
             workflow_name=self.workflow_name,
         )
 
+        # check if item with DOI exists
+        try:
+            dspace_item = self._get_item_from_dspace(item_submission.item_identifier)
+        except exceptions.DSpaceClientSearchError as exception:
+            item_submission.status = ItemSubmissionStatus.CREATE_FAILED
+            item_submission.status_details = str(exception)
+            return item_submission
+
+        if dspace_item and self._verify_item_from_dspace_matches_doi(
+            dspace_item, item_submission.item_identifier
+        ):
+            logger.info(
+                f"Found an item in DSpace associated with item_identifier={doi}: {dspace_item.handle}"  # noqa: E501
+            )
+            item_submission.dspace_handle = dspace_item.handle
+            item_submission.status = ItemSubmissionStatus.CREATE_SKIPPED
+            item_submission.status_details = (
+                f"Item with item_identifier={doi} already submitted to DSpace"
+            )
+            return item_submission
+
+        # get manuscript from Wiley server
         try:
             self._get_manuscript_from_wiley(
                 item_identifier=item_submission.item_identifier,
                 output_dir=output_dir,
             )
+        except exceptions.ItemBitstreamsNotFoundError as exception:
+            item_submission.status = ItemSubmissionStatus.CREATE_FAILED
+            item_submission.status_details = str(exception)
+            return item_submission
+
+        # get metadata from Crossref
+        try:
             self._get_metadata_from_crossref(
                 item_identifier=item_submission.item_identifier,
                 output_dir=output_dir,
             )
-        except (
-            exceptions.ItemBitstreamsNotFoundError,
-            exceptions.ItemMetadataNotFoundError,
-        ) as exception:
+        except exceptions.ItemMetadataNotFoundError as exception:
             item_submission.status = ItemSubmissionStatus.CREATE_FAILED
             item_submission.status_details = str(exception)
-        else:
-            item_submission.status = ItemSubmissionStatus.CREATE_SUCCESS
+            return item_submission
+
+        item_submission.status = ItemSubmissionStatus.CREATE_SUCCESS
 
         return item_submission
 
@@ -245,13 +342,14 @@ class Wiley(Workflow):
         filename = "MIT_Authored_Articles_Wiley.csv"
         return f"s3://{batch_location}{filename}"
 
-    def _get_completed_item_submission_ids(self) -> list[str]:
-        """Get completed Wiley item submissions.
+    def _get_ingested_item_ids_from_dynamodb(self) -> list[str]:
+        """Get completed Wiley item submissions from DynamoDB.
 
         Completed Wiley item submissions refer to items
         sent to the submission queue, represented with a status
         of "ingest_success".
         """
+        # get item submissions marked as completed from DynamoDB
         item_submissions = list(
             ItemSubmission.get_workflow_submissions(
                 workflow_name=self.workflow_name,
@@ -259,7 +357,69 @@ class Wiley(Workflow):
                 attributes_to_get=["item_identifier"],
             )
         )
+
         return [item_submission.item_identifier for item_submission in item_submissions]
+
+    def _get_item_from_dspace(self, item_identifier: str) -> DSpaceItem:
+        """Get Item object from DSpace given an item identifier.
+
+        This method expects only a single Item object for a given item identifier
+        (if any). If DSpaceClient.search_objects returns None or a list of more than
+        one Item objects, this method raises exceptions.DSpaceClientSearchError.
+        """
+        logger.debug(
+            f"Searching DSpace for an item with dc.relation.isversionof=https://doi.org/{item_identifier}"
+        )
+
+        dspace_objects = self.dspace_client.search_objects(
+            query=f"dc.relation.isversionof:{item_identifier}",
+            scope=CONFIG.wiley_collection_uuid,
+            dso_type="item",
+        )
+
+        if dspace_objects is None:
+            raise exceptions.DSpaceClientSearchError(
+                f"Failed search for item with dc.relation.isversionof={item_identifier} "
+                f"in collection {CONFIG.wiley_collection_uuid}"
+            )
+
+        if len(dspace_objects) > 1:
+            raise exceptions.DSpaceClientSearchError(
+                f"Expecting one item with dc.relation.isversionof={item_identifier} "
+                f"in collection {CONFIG.wiley_collection_uuid}; found {len(dspace_objects)} items"  # noqa: E501
+            )
+
+        if len(dspace_objects) == 0:
+            return None
+
+        return dspace_objects[0]
+
+    @staticmethod
+    def _verify_item_from_dspace_matches_doi(dspace_item: DSpaceItem, doi: str) -> bool:
+        """Verify that a DSpace item is associated with the DOI.
+
+        The DSpace search may return hits that only partially match the DOI
+        (e.g., because the metadata field is tokenized), so this method checks
+        the item's dc.relation.isversionof values directly. The DOI is
+        considered a match if it appears within any of those values, which
+        allows for values stored as a DOI URL (e.g., 'https://doi.org/<doi>').
+        The comparison is case-sensitive.
+
+        Args:
+            dspace_item: Item object returned by a DSpace search.
+            doi: The DOI to look for in the item's metadata.
+
+        Returns:
+            True if the DOI is found in dc.relation.isversionof, otherwise False.
+        """
+        if dspace_item.metadata.get("dc.relation.isversionof"):
+            dc_relation_isversionof_values = [
+                entry.get("value", "")
+                for entry in dspace_item.metadata["dc.relation.isversionof"]
+            ]
+            if doi in "|".join(dc_relation_isversionof_values):
+                return True
+        return False
 
     def _get_manuscript_from_wiley(self, item_identifier: str, output_dir: str) -> str:
         """Download PDF from Wiley.

@@ -1,4 +1,3 @@
-# ruff: noqa: TD002, TD003, FIX002
 import os
 from io import StringIO
 

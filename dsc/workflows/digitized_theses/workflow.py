@@ -1,4 +1,3 @@
-# ruff: noqa: FIX002, TD002, TD003
 import glob
 import json
 import logging

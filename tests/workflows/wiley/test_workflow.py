@@ -19,6 +19,11 @@ from dsc.workflows.wiley.workflow import Wiley
 
 @pytest.fixture(autouse=True)
 def _test_env_wiley(monkeypatch):
+    monkeypatch.setenv(
+        "OPENSCHOL_RW_API_CREDS_JSON",
+        '{"url": "mock://awesome-test-instance/server/api", "user": "user@test.com", "password": "topsecret"}',  # noqa: E501
+    )
+    monkeypatch.setenv("WILEY_COLLECTION_UUID", "uuid")
     monkeypatch.setenv("WILEY_BITSTREAM_API_URL", "mock.com/doi/am-pdf/")
     monkeypatch.setenv("WILEY_METADATA_API_URL", "mock.com/works/")
 
@@ -65,7 +70,7 @@ def mock_prepare_batch_dependencies(tmp_path):
         patch("dsc.workflows.wiley.workflow.pd.read_csv") as mock_read_csv,
         patch.object(Wiley, "_create_tmp_batch_dir", return_value=str(tmp_path)),
         patch.object(Wiley, "_get_current_wiley_csv_uri", return_value="s3://csv"),
-        patch.object(Wiley, "_get_completed_item_submission_ids", return_value=[]),
+        patch.object(Wiley, "_get_ingested_item_ids_from_dynamodb", return_value=[]),
     ):
 
         def _set_dois(dois):
@@ -179,7 +184,9 @@ def test_workflow_prepare_batch_max_create_size_count_successes_only(
 
 @patch("dsc.workflows.wiley.workflow.Wiley._get_manuscript_from_wiley")
 @patch("dsc.workflows.wiley.workflow.Wiley._get_metadata_from_crossref")
+@patch("dsc.workflows.wiley.workflow.Wiley._get_item_from_dspace")
 def test_workflow_prepare_item_submission_success(
+    mock_get_item_from_dspace,
     mock_get_metadata_from_crossref,
     mock_get_manuscript_from_wiley,
     wiley_workflow_instance,
@@ -196,6 +203,7 @@ def test_workflow_prepare_item_submission_success(
         workflow_name="wiley",
         status=ItemSubmissionStatus.CREATE_SUCCESS,
     )
+    mock_get_item_from_dspace.assert_called_once_with("10.1234/abcd")
     mock_get_manuscript_from_wiley.assert_called_once_with(
         item_identifier="10.1234/abcd",
         output_dir=str(tmp_path),
@@ -207,6 +215,7 @@ def test_workflow_prepare_item_submission_success(
 
 
 @patch("dsc.workflows.wiley.workflow.Wiley._get_manuscript_from_wiley")
+@patch("dsc.workflows.wiley.workflow.Wiley._get_item_from_dspace", new=MagicMock())
 def test_workflow_prepare_item_submission_failed(
     mock_get_manuscript_from_wiley,
     wiley_workflow_instance,
@@ -225,6 +234,31 @@ def test_workflow_prepare_item_submission_failed(
         workflow_name="wiley",
         status=ItemSubmissionStatus.CREATE_FAILED,
         status_details="No bitstreams found for the item submission",
+    )
+
+
+@patch("dsc.workflows.wiley.workflow.Wiley._get_item_from_dspace")
+def test_workflow_prepare_item_submission_skipped(
+    mock_get_item_from_dspace,
+    wiley_workflow_instance,
+    tmp_path,
+):
+    mock_get_item_from_dspace.return_value = MagicMock(
+        handle="1721.1/12345",
+        metadata={"dc.relation.isversionof": [{"value": "https://doi.org/10.1234/abcd"}]},
+    )
+    result = wiley_workflow_instance._prepare_item_submission(
+        doi="10.1234/abcd",
+        output_dir=str(tmp_path),
+    )
+
+    assert result == ItemSubmission(
+        batch_id="batch-aaa",
+        item_identifier="10.1234/abcd",
+        workflow_name="wiley",
+        dspace_handle="1721.1/12345",
+        status=ItemSubmissionStatus.CREATE_SKIPPED,
+        status_details="Item with item_identifier=10.1234/abcd already submitted to DSpace",  # noqa: E501
     )
 
 
