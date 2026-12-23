@@ -1,5 +1,7 @@
 import datetime as dt
+import json
 import logging
+import os
 from time import perf_counter
 
 import click
@@ -12,6 +14,43 @@ from dsc.workflows.base import Workflow
 
 logger = logging.getLogger(__name__)
 CONFIG = Config()
+
+
+def resolve_email_recipients(
+    ctx: click.Context, param: click.Parameter, value: str
+) -> str | None:
+    """Resolve the email recipients for a workflow.
+
+    If a value is provided via the CLI option, it is returned as is. Otherwise,
+    the value is read from the environment variable named
+    "<WORKFLOW_NAME>_EMAIL_RECIPIENTS", where the workflow name is uppercased
+    and hyphens are replaced with underscores.
+
+    Returns:
+        The email recipients string set for the invoked command
+        or None if not set.
+    """
+    if value is not None:
+        return value
+
+    # build the env var name for the workflow's email recipients list
+    # (e.g., "<WORKFLOW_NAME>_EMAIL_RECIPIENTS")
+    workflow_name = ctx.obj["workflow"].workflow_name
+    env_var_name = f"{workflow_name.upper().replace('-', '_')}_EMAIL_RECIPIENTS"
+
+    if not os.getenv(env_var_name):
+        return None
+
+    try:
+        email_recipients = json.loads(os.environ[env_var_name])
+    except json.JSONDecodeError as exception:
+        raise click.BadParameter(
+            f"Environment variable {env_var_name} must contain valid JSON: {exception}",
+            ctx=ctx,
+            param=param,
+        ) from exception
+
+    return email_recipients[ctx.command.name]
 
 
 @click.group()
@@ -104,8 +143,8 @@ def post_main_group_subcommand(
 @click.option(
     "-e",
     "--email-recipients",
+    callback=resolve_email_recipients,
     help="The recipients of the batch creation results email as a comma-delimited string",
-    default=None,
 )
 def create(
     ctx: click.Context,
@@ -230,8 +269,8 @@ def sync(
 @click.option(
     "-e",
     "--email-recipients",
+    callback=resolve_email_recipients,
     help="The recipients of the submission results email as a comma-delimited string",
-    default=None,
 )
 def submit(
     ctx: click.Context,
@@ -251,8 +290,8 @@ def submit(
 @click.option(
     "-e",
     "--email-recipients",
+    callback=resolve_email_recipients,
     help="The recipients of the submission results email as a comma-delimited string",
-    required=True,
 )
 def finalize(ctx: click.Context, email_recipients: str) -> None:
     """Analyze ingest results for a given batch."""
